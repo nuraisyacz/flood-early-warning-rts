@@ -1,0 +1,21 @@
+ESP-ROM:esp32c3-api1-20210207
+Build:Feb  7 2021
+rst:0x1 (POWERON),boot:0xc (SPI_FAST_FLASH_BOOT)
+SPIWP:0xee
+mode:DIO, clock div:1
+load:0x3fcd6100,len:0x420
+load:0x403ce000,len:0x90c
+load:0x403d0000,len:0x2370
+entry 0x403ce000
+itersPerMs=2577 tickRate=1000 Hz
+job,event,time_ms,release_ms,routine_done_ms
+S001,start,0.005,0,0
+S001,finish,2.020,0,0
+R001,start,2.073,0,0
+S002,start,20.002,20,17
+S002,finish,22.013,20,17
+R001,finish,39.245,0,35
+S003,start,40.002,40,35
+S003,finish,42.013,40,35
+S004,rapid_rise,60.004,60,35
+S006,rapid_rise,100.004,100,35
