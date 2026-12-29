@@ -1,7 +1,34 @@
-// WIF3008 Part 2.2: SensorTask vs RoutineTask contention test
+// WIF3008 flood early warning: scheduling and communication
 #include <Arduino.h>
+#include <atomic>
 #include "esp_timer.h"
+
+#if __has_include("src/hardware/sensor.h")
+#include "src/hardware/sensor.h"
+#include "src/hardware/alarm.h"
+#include "src/communication/communication.h"
+#else
+// Wokwi online editor stores the source files as separate tabs.
 #include "sensor.h"
+#include "alarm.h"
+#include "communication.h"
+#endif
+
+enum class RunMode {
+  SCHEDULING_BASELINE,
+  INTEGRATED_SYSTEM,
+  COMMUNICATION_SMOKE_TEST
+};
+
+// Select the mode and policy before starting the simulator.
+constexpr RunMode RUN_MODE = RunMode::INTEGRATED_SYSTEM;
+constexpr MessagePolicy COMMUNICATION_POLICY = MessagePolicy::FIFO;
+
+static std::atomic<int> latestWaterLevel{0};
+
+static bool communicationEnabled() {
+  return RUN_MODE != RunMode::SCHEDULING_BASELINE;
+}
 
 const uint32_t SENSOR_PERIOD_MS = 20;
 const uint32_t ROUTINE_PERIOD_MS = 200;
@@ -33,13 +60,30 @@ static void __attribute__((noinline)) burn(uint32_t iterations) {
 }
 
 static void SensorTask(void *) {
+  // The communication smoke test has its own controlled message workload.
+  if (RUN_MODE == RunMode::COMMUNICATION_SMOKE_TEST) {
+    for (;;) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+  }
+
   TickType_t last = xTaskGetTickCount();
   xTaskDelayUntil(&last, startTick - last);
   for (uint32_t job = 1;; job++) {
     if (job <= 3) addLog('S', job, "start");
-    int level = readWaterLevel(); // ADD (replaces TODO line)
-      if (detectRapidRise(level)) addLog('S', job, "rapid_rise"); // ADD
-      burn(itersPerMs * SENSOR_WORK_MS);
+    int level = readWaterLevel();
+
+    if (RUN_MODE == RunMode::INTEGRATED_SYSTEM) {
+      latestWaterLevel.store(level);
+    }
+
+    if (detectRapidRise(level)) {
+      // Record the detected event before simulated CPU work.
+      if (RUN_MODE == RunMode::INTEGRATED_SYSTEM) {
+        enqueueMessage(MessageType::URGENT, level);
+      }
+      addLog('S', job, "rapid_rise");
+    }
+
+    burn(itersPerMs * SENSOR_WORK_MS);
     if (job <= 3) addLog('S', job, "finish");
     xTaskDelayUntil(&last, pdMS_TO_TICKS(SENSOR_PERIOD_MS));
   }
@@ -48,9 +92,28 @@ static void SensorTask(void *) {
 static void RoutineTask(void *) {
   TickType_t last = xTaskGetTickCount();
   xTaskDelayUntil(&last, startTick - last);
+
+  if (RUN_MODE == RunMode::COMMUNICATION_SMOKE_TEST) {
+    // Identical workload for a quick policy verification.
+    // The actual generation timestamps are recorded by enqueueMessage().
+    enqueueMessage(MessageType::ROUTINE, 20);
+    xTaskDelayUntil(&last, pdMS_TO_TICKS(20));
+    enqueueMessage(MessageType::ROUTINE, 25);
+    xTaskDelayUntil(&last, pdMS_TO_TICKS(20));
+    enqueueMessage(MessageType::URGENT, 45);
+
+    // Stop generating messages; let the link and receiver finish.
+    for (;;) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+  }
+
   for (uint32_t job = 1;; job++) {
     routineDone = 0;
     if (job == 1) addLog('R', job, "start");
+
+    if (RUN_MODE == RunMode::INTEGRATED_SYSTEM) {
+      enqueueMessage(MessageType::ROUTINE, latestWaterLevel.load());
+    }
+
     for (uint32_t ms = 0; ms < ROUTINE_WORK_MS; ms++) {
       burn(itersPerMs);
       routineDone = ms + 1;
@@ -60,9 +123,20 @@ static void RoutineTask(void *) {
   }
 }
 
-// Placeholders until Farah's communication module is ready
-static void LinkTask(void *)  { for (;;) ulTaskNotifyTake(pdTRUE, portMAX_DELAY); }
-static void AlarmTask(void *) { for (;;) ulTaskNotifyTake(pdTRUE, portMAX_DELAY); }
+// Event-driven communication tasks; stay blocked in scheduling-baseline mode.
+static void LinkTask(void *) {
+  if (!communicationEnabled()) {
+    for (;;) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+  }
+  for (;;) processNextMessage();
+}
+
+static void AlarmTask(void *) {
+  if (!communicationEnabled()) {
+    for (;;) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+  }
+  for (;;) processReceivedMessage();
+}
 
 static void makeTask(TaskFunction_t fn, const char *name, UBaseType_t priority) {
   if (xTaskCreate(fn, name, 4096, nullptr, priority, nullptr) != pdPASS) {
@@ -84,6 +158,22 @@ void setup() {
   initSensor();
   setSensorMode(SENSOR_MODE_SCRIPTED);
 
+  if (communicationEnabled()) {
+    initAlarm();
+
+    if (!initCommunication(COMMUNICATION_POLICY)) {
+      Serial.println("ERROR: communication initialisation failed");
+      // Do not start tasks if their communication resources are missing.
+      for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+
+    Serial.printf("Communication policy: %s\n",
+        COMMUNICATION_POLICY == MessagePolicy::FIFO ? "FIFO" : "URGENT_FIRST");
+    Serial.println(RUN_MODE == RunMode::COMMUNICATION_SMOKE_TEST
+        ? "Mode: COMMUNICATION_SMOKE_TEST"
+        : "Mode: INTEGRATED_SYSTEM");
+  }
+
   vTaskDelay(1);  // line up with a tick boundary
   startTick = xTaskGetTickCount() + pdMS_TO_TICKS(100);
   epochUs = esp_timer_get_time() + 100000;
@@ -96,6 +186,24 @@ void setup() {
 
 void loop() {
   static bool printed = false;
+
+  // Print communication evidence after the test messages have had time to finish.
+  // Integrated mode prints a finite snapshot; formal tests should use a defined
+  // release window and allow all measured urgent deadlines to resolve.
+  if (communicationEnabled()) {
+    const int64_t traceAfterUs =
+        RUN_MODE == RunMode::COMMUNICATION_SMOKE_TEST ? 600000 : 1500000;
+
+    if (!printed && esp_timer_get_time() > epochUs + traceAfterUs) {
+      printed = true;
+      printCommunicationTrace();
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(100));
+    return;
+  }
+
+  // Original Part 2 scheduling trace.
   if (!printed && esp_timer_get_time() > epochUs + 500000) {
     printed = true;
     Serial.println("job,event,time_ms,release_ms,routine_done_ms");
