@@ -7,33 +7,38 @@
 #include "src/hardware/sensor.h"
 #include "src/hardware/alarm.h"
 #include "src/communication/communication.h"
+#include "src/config/test_config.h"
+#include "src/timing/timing.h"
 #else
 // Wokwi online editor stores the source files as separate tabs.
 #include "sensor.h"
 #include "alarm.h"
 #include "communication.h"
+#include "test_config.h"
+#include "timing.h"
 #endif
 
 enum class RunMode {
   SCHEDULING_BASELINE,
   INTEGRATED_SYSTEM,
-  COMMUNICATION_SMOKE_TEST
+  COMMUNICATION_SMOKE_TEST,
+  TIMING_TEST  // integrated system, 2 s window, every job timed (Parts 2.3-2.5)
 };
 
 // Select the mode and policy before starting the simulator.
-constexpr RunMode RUN_MODE = RunMode::INTEGRATED_SYSTEM;
+constexpr RunMode RUN_MODE = RunMode::TIMING_TEST;
 constexpr MessagePolicy COMMUNICATION_POLICY = MessagePolicy::FIFO;
 
+// TIMING_TEST is the integrated system plus job timing.
+constexpr bool TIMING_TEST = RUN_MODE == RunMode::TIMING_TEST;
+constexpr bool INTEGRATED = RUN_MODE == RunMode::INTEGRATED_SYSTEM || TIMING_TEST;
+
 static std::atomic<int> latestWaterLevel{0};
+static int testLevels[SENSOR_JOBS];    // scripted input for TIMING_TEST
 
 static bool communicationEnabled() {
   return RUN_MODE != RunMode::SCHEDULING_BASELINE;
 }
-
-const uint32_t SENSOR_PERIOD_MS = 20;
-const uint32_t ROUTINE_PERIOD_MS = 200;
-const uint32_t SENSOR_WORK_MS = 2;     // stress test: 12
-const uint32_t ROUTINE_WORK_MS = 35;
 
 static uint32_t itersPerMs;
 static TickType_t startTick;           // common release point (ticks)
@@ -59,6 +64,13 @@ static void __attribute__((noinline)) burn(uint32_t iterations) {
   for (uint32_t i = 0; i < iterations; i++) x = x + i;
 }
 
+// Measure how long a burst of work takes when nothing else is running.
+static float measureWorkMs(uint32_t workMs) {
+  const int64_t t0 = esp_timer_get_time();
+  for (uint32_t ms = 0; ms < workMs; ms++) burn(itersPerMs);
+  return (esp_timer_get_time() - t0) / 1000.0f;
+}
+
 static void SensorTask(void *) {
   // The communication smoke test has its own controlled message workload.
   if (RUN_MODE == RunMode::COMMUNICATION_SMOKE_TEST) {
@@ -68,22 +80,27 @@ static void SensorTask(void *) {
   TickType_t last = xTaskGetTickCount();
   xTaskDelayUntil(&last, startTick - last);
   for (uint32_t job = 1;; job++) {
+    if (TIMING_TEST) {
+      if (job > SENSOR_JOBS) vTaskSuspend(nullptr);  // test window is over
+      timingStart(TimedTask::SENSOR, job);
+    }
     if (job <= 3) addLog('S', job, "start");
     int level = readWaterLevel();
 
-    if (RUN_MODE == RunMode::INTEGRATED_SYSTEM) {
+    if (INTEGRATED) {
       latestWaterLevel.store(level);
     }
 
     if (detectRapidRise(level)) {
       // Record the detected event before simulated CPU work.
-      if (RUN_MODE == RunMode::INTEGRATED_SYSTEM) {
+      if (INTEGRATED) {
         enqueueMessage(MessageType::URGENT, level);
       }
       addLog('S', job, "rapid_rise");
     }
 
     burn(itersPerMs * SENSOR_WORK_MS);
+    if (TIMING_TEST) timingFinish(TimedTask::SENSOR, job);
     if (job <= 3) addLog('S', job, "finish");
     xTaskDelayUntil(&last, pdMS_TO_TICKS(SENSOR_PERIOD_MS));
   }
@@ -107,10 +124,14 @@ static void RoutineTask(void *) {
   }
 
   for (uint32_t job = 1;; job++) {
+    if (TIMING_TEST) {
+      if (job > ROUTINE_JOBS) vTaskSuspend(nullptr);  // test window is over
+      timingStart(TimedTask::ROUTINE, job);
+    }
     routineDone = 0;
     if (job == 1) addLog('R', job, "start");
 
-    if (RUN_MODE == RunMode::INTEGRATED_SYSTEM) {
+    if (INTEGRATED) {
       enqueueMessage(MessageType::ROUTINE, latestWaterLevel.load());
     }
 
@@ -118,6 +139,7 @@ static void RoutineTask(void *) {
       burn(itersPerMs);
       routineDone = ms + 1;
     }
+    if (TIMING_TEST) timingFinish(TimedTask::ROUTINE, job);
     if (job == 1) addLog('R', job, "finish");
     xTaskDelayUntil(&last, pdMS_TO_TICKS(ROUTINE_PERIOD_MS));
   }
@@ -158,6 +180,22 @@ void setup() {
   initSensor();
   setSensorMode(SENSOR_MODE_SCRIPTED);
 
+  if (TIMING_TEST) {
+    itersPerMs = ITERS_PER_MS;  // same fixed loop count in both tests
+    for (uint32_t job = 1; job <= SENSOR_JOBS; job++) {
+      testLevels[job - 1] = testWaterLevel(job);
+    }
+    setScriptedSequence(testLevels, SENSOR_JOBS);
+
+    Serial.printf("Timing test: %s, fixed itersPerMs=%lu, window=%lu ms\n",
+                  STRESS_TEST ? "STRESS" : "NORMAL", (unsigned long)itersPerMs,
+                  (unsigned long)TEST_DURATION_MS);
+    Serial.printf("Sensor work: target %lu ms, measured %.3f ms\n",
+                  (unsigned long)SENSOR_WORK_MS, measureWorkMs(SENSOR_WORK_MS));
+    Serial.printf("Routine work: target %lu ms, measured %.3f ms\n",
+                  (unsigned long)ROUTINE_WORK_MS, measureWorkMs(ROUTINE_WORK_MS));
+  }
+
   if (communicationEnabled()) {
     initAlarm();
 
@@ -171,12 +209,13 @@ void setup() {
         COMMUNICATION_POLICY == MessagePolicy::FIFO ? "FIFO" : "URGENT_FIRST");
     Serial.println(RUN_MODE == RunMode::COMMUNICATION_SMOKE_TEST
         ? "Mode: COMMUNICATION_SMOKE_TEST"
-        : "Mode: INTEGRATED_SYSTEM");
+        : TIMING_TEST ? "Mode: TIMING_TEST" : "Mode: INTEGRATED_SYSTEM");
   }
 
   vTaskDelay(1);  // line up with a tick boundary
   startTick = xTaskGetTickCount() + pdMS_TO_TICKS(100);
   epochUs = esp_timer_get_time() + 100000;
+  if (TIMING_TEST) timingBegin(epochUs);
 
   makeTask(AlarmTask, "Alarm", 4);
   makeTask(SensorTask, "Sensor", 3);
@@ -186,6 +225,20 @@ void setup() {
 
 void loop() {
   static bool printed = false;
+
+  // Print once, after the test window and all deadlines have passed.
+  if (TIMING_TEST) {
+    const int64_t endUs = (int64_t)(TEST_DURATION_MS + TEST_DRAIN_MS) * 1000;
+    if (!printed && esp_timer_get_time() > epochUs + endUs) {
+      printed = true;
+      printTimingResults();
+      Serial.println("=== MESSAGES ===");
+      printCommunicationTrace();
+      Serial.println("=== END OF TEST ===");
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+    return;
+  }
 
   // Print communication evidence after the test messages have had time to finish.
   // Integrated mode prints a finite snapshot; formal tests should use a defined
