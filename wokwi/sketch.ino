@@ -223,6 +223,17 @@ void setup() {
   makeTask(RoutineTask, "Routine", 1);
 }
 
+static void printScheduleLog() {
+  Serial.println("job,event,time_ms,release_ms,routine_done_ms");
+  for (int i = 0; i < logCount; i++) {
+    const Entry &e = logBuf[i];
+    uint32_t period = e.task == 'S' ? SENSOR_PERIOD_MS : ROUTINE_PERIOD_MS;
+    Serial.printf("%c%03lu,%s,%.3f,%lu,%lu\n", e.task, (unsigned long)e.job,
+                  e.event, e.t / 1000.0,
+                  (unsigned long)((e.job - 1) * period), (unsigned long)e.done);
+  }
+}
+
 void loop() {
   static bool printed = false;
 
@@ -249,24 +260,18 @@ void loop() {
 
     if (!printed && esp_timer_get_time() > epochUs + traceAfterUs) {
       printed = true;
-      printCommunicationTrace();
+      if (RUN_MODE == RunMode::INTEGRATED_SYSTEM) printScheduleLog();
+        printCommunicationTrace();
     }
 
     vTaskDelay(pdMS_TO_TICKS(100));
     return;
   }
 
-  // Original Part 2 scheduling trace.
+    // Original Part 2 scheduling trace.
   if (!printed && esp_timer_get_time() > epochUs + 500000) {
     printed = true;
-    Serial.println("job,event,time_ms,release_ms,routine_done_ms");
-    for (int i = 0; i < logCount; i++) {
-      const Entry &e = logBuf[i];
-      uint32_t period = e.task == 'S' ? SENSOR_PERIOD_MS : ROUTINE_PERIOD_MS;
-      Serial.printf("%c%03lu,%s,%.3f,%lu,%lu\n", e.task, (unsigned long)e.job,
-                    e.event, e.t / 1000.0,
-                    (unsigned long)((e.job - 1) * period), (unsigned long)e.done);
-    }
+    printScheduleLog();
   }
   vTaskDelay(pdMS_TO_TICKS(100));
 }
